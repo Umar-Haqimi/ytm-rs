@@ -164,6 +164,11 @@ pub fn out_of_step() -> bool {
     CTL.mismatch()
 }
 
+/// Vocals take longer to make than to play on this computer, so songs are left as they are.
+pub fn too_slow() -> bool {
+    CTL.too_slow()
+}
+
 pub fn failed() -> Option<String> {
     FAILED.lock().unwrap().clone()
 }
@@ -262,11 +267,12 @@ fn watch(e: &Engine) {
             continue;
         }
         let idle = e.last_used.lock().unwrap().elapsed() > IDLE;
-        if (!on() || idle)
+        let slow = too_slow();
+        if (!on() || idle || slow)
             && let Ok(mut c) = e.client.try_lock()
             && c.running()
         {
-            log::info!("sing: stopping the worker ({})", if on() { "idle" } else { "off" });
+            log::info!("sing: stopping the worker ({})", if !on() { "off" } else if slow { "too slow" } else { "idle" });
             c.stop();
             *e.child.lock().unwrap() = None;
         }

@@ -143,6 +143,10 @@ fn controls(app: &mut App, ui: &mut Ui) {
             Some((crate::tr!("sing-unavailable").to_owned(), theme::text_dim()))
         } else if app.sing_level >= 100 {
             Some((crate::tr!("sing-full").to_owned(), theme::text_dim()))
+        } else if sing::too_slow() {
+            // The lead-only model is the lighter one.
+            let s = if sing::current_model().id == "kara_2" { crate::tr!("sing-too-slow") } else { crate::tr!("sing-too-slow-try-lead") };
+            Some((s.to_owned(), theme::text_dim()))
         } else if sing::out_of_step() {
             Some((crate::tr!("sing-out-of-step").to_owned(), theme::text_dim()))
         } else if sing::preparing() {
