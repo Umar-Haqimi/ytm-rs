@@ -10,7 +10,7 @@
 # <version>-nightly.<date>, with .2, .3 for more on the same day. That version is
 # Cargo.toml's while it's unreleased (no v<version> tag yet), so bumping it by hand
 # (to 0.5.0, say) names the nightlies after it; once it's released, the next patch.
-# NIGHTLY_DAY stands in for today's date (Central, like the schedule), for testing.
+# NIGHTLY_DAY stands in for today's date (Central), for testing.
 set -euo pipefail
 
 out=${GITHUB_OUTPUT:-/dev/stdout}
