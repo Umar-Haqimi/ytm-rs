@@ -131,7 +131,7 @@ impl Ctl {
     pub fn renew(&self) {
         self.era.fetch_add(1, Ordering::Relaxed);
     }
-    fn era(&self) -> u32 {
+    pub fn era(&self) -> u32 {
         self.era.load(Ordering::Relaxed)
     }
     /// Vocals take longer to make than to play here, so none are made.
@@ -694,6 +694,10 @@ fn feed_song(job: &Job) -> anyhow::Result<()> {
     let next = |at: u64, step: u64| {
         let played = job.played.load(Ordering::Relaxed);
         let Some(to) = pace.borrow().next(at, step, played, rate) else {
+            if !gone() && super::try_cpu(job.era) {
+                *pace.borrow_mut() = Pace::default();
+                return Ok(at.max(played));
+            }
             // Not once another job's settings are in: it's this one's that were too slow.
             if !gone() {
                 log::warn!("sing: this computer is too slow for the {} model: the vocals of {:.1} s of song aren't made by the time it has played", super::MODELS[job.model as usize].id, step as f32 / rate as f32);

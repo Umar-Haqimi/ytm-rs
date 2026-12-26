@@ -14,7 +14,7 @@ pub mod source;
 pub mod worker;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,12 @@ impl Model {
     /// A segment, in samples at `MODEL_RATE`.
     pub fn seg_len(&self) -> usize {
         HOP * (self.dim_t - 1)
+    }
+
+    /// The model's largest layer in bytes: 48 channels of its input's size, as f32.
+    #[cfg(target_os = "linux")]
+    pub fn largest_layer(&self) -> u64 {
+        48 * 4 * (self.dim_f * self.dim_t) as u64
     }
 }
 
@@ -191,6 +197,11 @@ struct Engine {
     /// The worker was killed as Sing turned off: its connection is dropped before the next
     /// segment, not taken for a crash (which would move Sing to the processor for good).
     killed: AtomicBool,
+    /// The running worker is on the GPU.
+    on_gpu: AtomicBool,
+    /// `Ctl`'s count when the GPU was found too slow (`u32::MAX`: it wasn't): the CPU until
+    /// that moves on.
+    gpu_slow_era: AtomicU32,
 }
 
 /// A worker taking longer than this on one segment is hung (a GPU reset, say).
@@ -210,7 +221,8 @@ static ENGINE: LazyLock<Arc<Engine>> = LazyLock::new(|| {
         let spawn = Box::new(move |ep| match weak.upgrade() {
             Some(e) => {
                 let m = e.job_model.load(Ordering::Relaxed);
-                let conn = client::spawn_child(ep, &MODELS[m as usize], &e.child)?;
+                let (conn, on) = client::spawn_child(ep, &MODELS[m as usize], &e.child)?;
+                e.on_gpu.store(on != client::Ep::Cpu, Ordering::Relaxed);
                 e.worker_model.store(m, Ordering::Relaxed);
                 Ok(conn)
             }
@@ -230,6 +242,8 @@ static ENGINE: LazyLock<Arc<Engine>> = LazyLock::new(|| {
             worker_model: AtomicU8::new(u8::MAX),
             job_model: AtomicU8::new(CTL.model()),
             killed: AtomicBool::new(false),
+            on_gpu: AtomicBool::new(false),
+            gpu_slow_era: AtomicU32::new(u32::MAX),
         }
     });
     // Each song's feeder on a thread of its own: they wait on downloads and the worker.
@@ -322,6 +336,7 @@ fn separate(rate: u32, l: &[f32], r: &[f32], wanted: &dyn Fn() -> bool) -> anyho
     if e.killed.swap(false, Ordering::SeqCst) {
         c.stop();
     }
+    c.avoid_gpu(e.gpu_slow_era.load(Ordering::Relaxed) == CTL.era());
     // Another model chosen since it started (a segment was in it as it was chosen).
     let model = CTL.model();
     if c.running() && e.worker_model.load(Ordering::Relaxed) != model {
@@ -355,6 +370,18 @@ fn separate(rate: u32, l: &[f32], r: &[f32], wanted: &dyn Fn() -> bool) -> anyho
         Ok(_) => *FAILED.lock().unwrap() = None,
     }
     res
+}
+
+/// The worker can't keep up with the song: whether there's the CPU to try yet, as the worker
+/// was on the GPU (an old integrated one can be the slower of the two).
+fn try_cpu(era: u32) -> bool {
+    let Some(e) = LazyLock::get(&ENGINE) else { return false };
+    let was_gpu = e.on_gpu.swap(false, Ordering::Relaxed);
+    if was_gpu {
+        log::info!("sing: the GPU can't keep up, trying the CPU");
+        e.gpu_slow_era.store(era, Ordering::Relaxed);
+    }
+    was_gpu
 }
 
 /// Have a feeder start on a song's vocals (non-blocking: called from the audio thread).
