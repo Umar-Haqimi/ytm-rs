@@ -15,6 +15,7 @@ pub enum Ep {
     Cpu,
     DirectMl,
     CoreMl,
+    WebGpu,
 }
 
 impl Ep {
@@ -24,6 +25,8 @@ impl Ep {
             Ep::DirectMl
         } else if cfg!(target_os = "macos") {
             Ep::CoreMl
+        } else if cfg!(target_os = "linux") {
+            Ep::WebGpu
         } else {
             Ep::Cpu
         }
@@ -34,11 +37,18 @@ impl Ep {
             Ep::Cpu => "cpu",
             Ep::DirectMl => "dml",
             Ep::CoreMl => "coreml",
+            Ep::WebGpu => "webgpu",
         }
     }
 
+    const ALL: [Ep; 4] = [Ep::Cpu, Ep::DirectMl, Ep::CoreMl, Ep::WebGpu];
+
     pub fn from_arg(s: &str) -> Option<Ep> {
-        [Ep::Cpu, Ep::DirectMl, Ep::CoreMl].into_iter().find(|e| e.arg() == s)
+        Self::ALL.into_iter().find(|e| e.arg() == s)
+    }
+
+    pub fn from_code(c: u32) -> Option<Ep> {
+        Self::ALL.into_iter().find(|e| e.code() == c)
     }
 
     pub fn code(self) -> u32 {
@@ -59,16 +69,28 @@ pub struct Client {
     preferred: Ep,
     /// The GPU failed: the CPU from now on. Saved by `on_fallback`.
     cpu: bool,
+    /// The GPU works, but can't keep up with the song: the CPU for now.
+    slow: bool,
     on_fallback: Box<dyn FnMut() + Send>,
 }
 
 impl Client {
     pub fn new(spawn: Spawn, preferred: Ep, cpu: bool, on_fallback: Box<dyn FnMut() + Send>) -> Self {
-        Self { spawn, conn: None, preferred, cpu: cpu || preferred == Ep::Cpu, on_fallback }
+        Self { spawn, conn: None, preferred, cpu: cpu || preferred == Ep::Cpu, slow: false, on_fallback }
     }
 
     pub fn ep(&self) -> Ep {
-        if self.cpu { Ep::Cpu } else { self.preferred }
+        if self.cpu || self.slow { Ep::Cpu } else { self.preferred }
+    }
+
+    /// Whether to leave a GPU that can't keep up for the CPU. Not remembered, as it may have
+    /// been busy with something else.
+    pub fn avoid_gpu(&mut self, avoid: bool) {
+        let before = self.ep();
+        self.slow = avoid;
+        if self.ep() != before {
+            self.stop();
+        }
     }
 
     pub fn running(&self) -> bool {
@@ -208,8 +230,9 @@ pub fn threads() -> usize {
 }
 
 /// Start a worker on `ep` and wait for it to load its model. `killer` gets its process,
-/// for a watchdog to kill a hung one (its pipes then end with an error).
-pub fn spawn_child(ep: Ep, m: &super::Model, killer: &Mutex<Option<Arc<Mutex<Child>>>>) -> anyhow::Result<Box<dyn Conn>> {
+/// for a watchdog to kill a hung one (its pipes then end with an error). Also what it runs on:
+/// a `WebGpu` worker without a GPU to use runs on the CPU.
+pub fn spawn_child(ep: Ep, m: &super::Model, killer: &Mutex<Option<Arc<Mutex<Child>>>>) -> anyhow::Result<(Box<dyn Conn>, Ep)> {
     let dir = super::dir();
     let runtime = super::install::runtime_dir(&dir);
     let model = super::install::model_path(&dir, m);
@@ -249,11 +272,10 @@ pub fn spawn_child(ep: Ep, m: &super::Model, killer: &Mutex<Option<Arc<Mutex<Chi
             return Err(anyhow::Error::from(e).context(format!("sing: the {} worker didn't start{exit}", ep.arg())));
         }
     };
-    if got != ep.code() {
-        anyhow::bail!("sing: the worker started on {got}, not {}", ep.code());
-    }
-    log::info!("sing: worker running on {} with {}", ep.arg(), m.id);
-    Ok(Box::new(conn))
+    let on = Ep::from_code(got).filter(|on| *on == ep || (ep == Ep::WebGpu && *on == Ep::Cpu));
+    let Some(on) = on else { anyhow::bail!("sing: the worker started on {got}, not {}", ep.code()) };
+    log::info!("sing: worker running on {} with {}", on.arg(), m.id);
+    Ok((Box::new(conn), on))
 }
 
 #[cfg(test)]
@@ -362,6 +384,27 @@ mod tests {
         let mut c = Client::new(spawn, Ep::DirectMl, true, Box::new(|| {}));
         c.separate(44_100, &[0.0], &[0.0], &|| true).unwrap();
         assert_eq!(*s.lock().unwrap(), [Ep::Cpu]);
+    }
+
+    #[test]
+    fn a_gpu_too_slow_is_left_for_the_cpu_but_not_for_good() {
+        let (mut c, spawned, fallbacks) = client(Some(None), false);
+        c.separate(48_000, &[1.0], &[2.0], &|| true).unwrap();
+        for (avoid, ep) in [(true, Ep::Cpu), (true, Ep::Cpu), (false, Ep::DirectMl)] {
+            c.avoid_gpu(avoid);
+            assert_eq!(c.ep(), ep);
+            c.separate(48_000, &[1.0], &[2.0], &|| true).unwrap();
+        }
+        // A worker is only started again when that changes.
+        assert_eq!(*spawned.lock().unwrap(), [Ep::DirectMl, Ep::Cpu, Ep::DirectMl]);
+        assert_eq!(fallbacks.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn every_ep_is_known_by_its_argument_and_code() {
+        for ep in Ep::ALL {
+            assert_eq!((Ep::from_arg(ep.arg()), Ep::from_code(ep.code())), (Some(ep), Some(ep)));
+        }
     }
 
     #[test]

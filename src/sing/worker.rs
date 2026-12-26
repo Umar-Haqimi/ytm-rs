@@ -1,5 +1,5 @@
 //! The Sing worker: `ytm-rs --sing-worker <runtime dir> <model file> <model id> <ep> <threads>`.
-//! A child process of the app's own binary, so ONNX Runtime (and DirectML, and the model's
+//! A child process of the app's own binary, so ONNX Runtime (and its GPU parts, and the model's
 //! memory) is only ever loaded here, and all of it goes back to the system when the app
 //! stops it. It reads segments from stdin and writes their vocals to stdout (`proto`).
 
@@ -45,6 +45,11 @@ fn main(args: &[OsString]) -> anyhow::Result<()> {
     lower_priority();
     end_with_app();
 
+    // Without a GPU it can use, it's the CPU, as if asked for: no failure to remember, so a
+    // GPU (or its driver) added later is used.
+    #[cfg(target_os = "linux")]
+    let ep = if ep == Ep::WebGpu && !gpu_fits(model) { Ep::Cpu } else { ep };
+
     let mut sep = Mdx::load(&runtime, Path::new(model_file), model, ep, threads)?;
     let mut out = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
     proto::write_ready(&mut out, ep.code())?;
@@ -86,6 +91,37 @@ fn end_with_app() {
     }
 }
 
+/// Whether there's a GPU with a Vulkan driver that takes the model. The plugin looks for one
+/// itself, but it settles for a software driver (llvmpipe), far slower than ONNX Runtime on
+/// the CPU, and only finds out mid-song that a layer is too large for the GPU.
+#[cfg(target_os = "linux")]
+fn gpu_fits(m: &Model) -> bool {
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(desc);
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else { return false };
+    // The plugin's own switch, for trying it on a computer without a GPU.
+    let software = std::env::var_os("ORT_WEBGPU_EP_ALLOW_SOFTWARE_ADAPTER").is_some_and(|v| v == "1");
+    // The fastest kind first, as the plugin is asked to choose.
+    let rank = |t| match t {
+        DiscreteGpu => Some(0),
+        IntegratedGpu => Some(1),
+        VirtualGpu => Some(2),
+        Cpu if software => Some(3),
+        _ => None,
+    };
+    let adapters = rt.block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+    let Some((_, gpu)) = adapters.iter().filter_map(|a| Some((rank(a.get_info().device_type)?, a))).min_by_key(|(r, _)| *r) else {
+        eprintln!("sing worker: no GPU with a Vulkan driver, using the CPU");
+        return false;
+    };
+    let (name, most, needs) = (gpu.get_info().name, gpu.limits().max_storage_buffer_binding_size, m.largest_layer());
+    let fits = most >= needs;
+    eprintln!("sing worker: {name} takes buffers of {} MB, the model needs {} MB: using the {}", most >> 20, needs >> 20, if fits { "GPU" } else { "CPU" });
+    fits
+}
+
 /// One segment at the song's `rate` in, its vocal at the same rate out.
 fn separate(sep: &mut Mdx, rate: u32, l: &[f32], r: &[f32]) -> anyhow::Result<(Vec<f32>, Vec<f32>)> {
     let n = l.len();
@@ -119,6 +155,10 @@ pub fn resample(l: &[f32], r: &[f32], from: u32, to: u32) -> anyhow::Result<(Vec
     out.truncate((frames as u64 * to as u64).div_ceil(from as u64) as usize * 2);
     Ok((out.iter().step_by(2).copied().collect(), out.iter().skip(1).step_by(2).copied().collect()))
 }
+
+/// The WebGPU plugin's name for itself.
+#[cfg(target_os = "linux")]
+const WEBGPU_EP: &str = "WebGpuExecutionProvider";
 
 /// MDX-Net: the STFT is outside the graph. Input and output `[1, 4, dim_f, dim_t]` with
 /// channels (L re, L im, R re, R im), periodic Hann, hop 1024, centered (reflect pad).
@@ -155,6 +195,14 @@ impl Mdx {
                 .map_err(e)?
                 .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])
                 .map_err(e)?,
+            #[cfg(target_os = "linux")]
+            Ep::WebGpu => {
+                env.register_ep_library("webgpu", runtime.join(super::install::WEBGPU_LIB)).map_err(|e| anyhow!("load the WebGPU plugin: {e}"))?;
+                // One stands for all GPUs: the plugin chooses among them by the option.
+                let gpu = env.devices().find(|d| d.ep().is_ok_and(|n| n == WEBGPU_EP)).ok_or_else(|| anyhow!("no GPU for the WebGPU plugin"))?;
+                let options = [(format!("{WEBGPU_EP}.powerPreference"), "high-performance".to_string())];
+                b.with_devices([gpu], Some(&options)).map_err(e)?.with_intra_threads(threads).map_err(e)?.with_intra_op_spinning(false).map_err(e)?
+            }
             #[cfg(target_os = "macos")]
             Ep::CoreMl => b.with_intra_threads(threads).map_err(e)?.with_execution_providers([ort::ep::CoreML::default().build().error_on_failure()]).map_err(e)?,
             _ => b.with_intra_threads(threads).map_err(e)?.with_inter_threads(1).map_err(e)?.with_intra_op_spinning(false).map_err(e)?,

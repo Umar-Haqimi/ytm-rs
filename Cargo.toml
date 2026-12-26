@@ -107,6 +107,8 @@ windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_No
 cpal = { version = "0.18.2", features = ["realtime"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Sing on the GPU through ONNX Runtime's WebGPU plugin (on Vulkan): plugins need API 22.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-22"] }
 # The Secret Service (GNOME Keyring, KWallet) for the sign-ins.
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
 # The tray icon (tray.rs), over D-Bus. On async-io, as the other users of zbus 5 here are:

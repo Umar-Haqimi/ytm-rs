@@ -1,8 +1,8 @@
-//! Sing's download, on demand: ONNX Runtime (with DirectML on Windows) and the separation
-//! model, into `<data>/sing/`. Each file is pinned to its SHA-256, written as `.part` and
+//! Sing's download, on demand: ONNX Runtime (with DirectML on Windows, and its WebGPU plugin
+//! on Linux) and the separation model, into `<data>/sing/`. Each file is pinned to its SHA-256, written as `.part` and
 //! renamed into place once it checks out, so a file that's there is a whole, checked one.
 //!
-//! ONNX Runtime and DirectML come from their NuGet packages. Those are large (DirectML's is
+//! ONNX Runtime, DirectML and the WebGPU plugin come from their NuGet packages. Those are large (DirectML's is
 //! 200 MB) for the one library wanted from each, so only that file's bytes are fetched:
 //! the zip's directory from its end, then the file's compressed bytes, by HTTP range.
 
@@ -50,6 +50,9 @@ const ORT_DML: &str = nuget!("microsoft.ml.onnxruntime.directml", "1.24.4");
 const ORT_CPU: &str = nuget!("microsoft.ml.onnxruntime", "1.24.4");
 #[allow(dead_code)]
 const DIRECTML: &str = nuget!("microsoft.ai.directml", "1.15.4");
+// Takes ONNX Runtime 1.24.4 or later.
+#[allow(dead_code)]
+const WEBGPU: &str = nuget!("microsoft.ml.onnxruntime.ep.webgpu", "0.6.0");
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub const RUNTIME: Option<Runtime> = Some(Runtime {
@@ -70,12 +73,18 @@ pub const RUNTIME: Option<Runtime> = Some(Runtime {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const RUNTIME: Option<Runtime> = Some(Runtime {
     dir: "onnxruntime-1.24.4",
-    assets: &[Asset { file: "libonnxruntime.so", url: ORT_CPU, entry: Some("runtimes/linux-x64/native/libonnxruntime.so"), size: 22_159_232, download: 7_950_245, sha256: "d132535d051344ff5c64c9c200004150559049a81ed330eb4422c1962fb6b7e4" }],
+    assets: &[
+        Asset { file: "libonnxruntime.so", url: ORT_CPU, entry: Some("runtimes/linux-x64/native/libonnxruntime.so"), size: 22_159_232, download: 7_950_245, sha256: "d132535d051344ff5c64c9c200004150559049a81ed330eb4422c1962fb6b7e4" },
+        Asset { file: WEBGPU_LIB, url: WEBGPU, entry: Some("runtimes/linux-x64/native/libonnxruntime_providers_webgpu.so"), size: 17_387_560, download: 7_221_991, sha256: "5b711b9dcececc2d08ffb33d3847df4c7d24804c2d1ff93aa26d2d11891c9916" },
+    ],
 });
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub const RUNTIME: Option<Runtime> = Some(Runtime {
     dir: "onnxruntime-1.24.4",
-    assets: &[Asset { file: "libonnxruntime.so", url: ORT_CPU, entry: Some("runtimes/linux-arm64/native/libonnxruntime.so"), size: 18_625_376, download: 6_977_175, sha256: "52b2a0e75e79468404284fec38ad5ee1a7a996232274f5e1b84f3e793fb07554" }],
+    assets: &[
+        Asset { file: "libonnxruntime.so", url: ORT_CPU, entry: Some("runtimes/linux-arm64/native/libonnxruntime.so"), size: 18_625_376, download: 6_977_175, sha256: "52b2a0e75e79468404284fec38ad5ee1a7a996232274f5e1b84f3e793fb07554" },
+        Asset { file: WEBGPU_LIB, url: WEBGPU, entry: Some("runtimes/linux-arm64/native/libonnxruntime_providers_webgpu.so"), size: 14_778_272, download: 6_349_488, sha256: "f883094e682f385177cc1ff536005166d18dea8647daeb3d4ae0d030f0fce659" },
+    ],
 });
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub const RUNTIME: Option<Runtime> = Some(Runtime {
@@ -91,6 +100,10 @@ pub const RUNTIME_LIB: &str = "onnxruntime.dll";
 pub const RUNTIME_LIB: &str = "libonnxruntime.dylib";
 #[cfg(not(any(windows, target_os = "macos")))]
 pub const RUNTIME_LIB: &str = "libonnxruntime.so";
+
+/// ONNX Runtime's WebGPU plugin: Sing on the GPU on Linux.
+#[cfg(target_os = "linux")]
+pub const WEBGPU_LIB: &str = "libonnxruntime_providers_webgpu.so";
 
 pub fn runtime_dir(dir: &Path) -> PathBuf {
     dir.join(RUNTIME.as_ref().map_or("onnxruntime", |r| r.dir))
